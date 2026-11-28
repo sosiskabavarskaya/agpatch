@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.1.1 — 2026-11-28
+
+- Prevent backup loss when an existing target is inaccessible: only ENOENT means
+  missing; access, I/O, and non-directory errors abort cleanup before deletion.
+- Recognize interrupted-write staging files, including v2.1.0 names. Preview
+  recovery cleanup and remove only with `--delete`, including metadata-write
+  crashes; keep rejecting unknown files, unsafe entries, and unindexed originals.
+- Continue restore past corrupt or unreadable candidates, accepting only a fully
+  validated exact match. Preserve legacy recovery if optional central import fails.
+- Validate legacy migration in two passes and import one backup at a time, with
+  source-change checks, instead of retaining the whole history in memory.
+- Detect running executables by device/inode through parent-directory aliases;
+  retain canonical-path checks for still-running replaced executable images.
+- Add regression tests for permission/I/O failures, process interruption, old and
+  new staging names, corrupt backups, memory limits, and real executable aliases.
+
 ## 2.1.0 — 2026-11-28
 
 - Store new backups under `${XDG_DATA_HOME:-~/.local/share}/agpatch/backups`,

@@ -4,9 +4,9 @@ A small, dependency-free CLI for maintaining a local Antigravity client patch on
 Linux and WSL. Python 3.10 or newer; no pip packages, daemon, network access, or
 administrator privileges are required by the CLI.
 
-This is a **private personal project**. Version 2.1.0 includes a central backup
-store, migration from legacy copies, and cleanup with a preview. A stable CLI
-release does not imply verified compatibility with current Google clients.
+This is a **private personal project**. Version 2.1.1 hardens backup cleanup and
+recovery, handles interrupted writes, and reduces migration memory use. A stable
+CLI release does not imply verified compatibility with current Google clients.
 
 ## What it does
 
@@ -55,13 +55,13 @@ The repository and its releases are private, so authenticate GitHub CLI first
 running agpatch. If Python is missing, install Ubuntu's `python3` package first.
 
 ```bash
-mkdir -p ~/Downloads/agpatch-2.1.0
-cd ~/Downloads/agpatch-2.1.0
-gh release download v2.1.0 --repo sosiskabavarskaya/agpatch \
-  --pattern 'agpatch-2.1.0-linux.tar.gz' --pattern SHA256SUMS
+mkdir -p ~/Downloads/agpatch-2.1.1
+cd ~/Downloads/agpatch-2.1.1
+gh release download v2.1.1 --repo sosiskabavarskaya/agpatch \
+  --pattern 'agpatch-2.1.1-linux.tar.gz' --pattern SHA256SUMS
 sha256sum -c SHA256SUMS
-tar -xzf agpatch-2.1.0-linux.tar.gz
-cd agpatch-2.1.0-linux
+tar -xzf agpatch-2.1.1-linux.tar.gz
+cd agpatch-2.1.1-linux
 bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 agpatch --version
@@ -78,7 +78,7 @@ Alternatively, install from a reviewed checkout:
 ```bash
 gh repo clone sosiskabavarskaya/agpatch
 cd agpatch
-git checkout v2.1.0
+git checkout v2.1.1
 bash install.sh
 ```
 
@@ -171,7 +171,17 @@ copies all legacy originals for selected/discovered targets into the central
 store, without changing the client or deleting old copies. It is safe to repeat.
 Use `--path` for an existing target outside automatic discovery. Applying to an
 already patched file or restoring it also imports the matching legacy original.
-No vendor binaries are downloaded or executed during migration.
+Migration validates all sources first, then revalidates and imports them one at
+a time. Memory use depends on a single backup rather than the entire history.
+If a source changes or an import fails, earlier imports may remain; legacy files
+are retained and migration can be repeated. No vendor binaries are downloaded or
+executed during migration.
+
+Restore skips unreadable, unsafe, or corrupt backup candidates with a warning
+and continues looking for an exact, validated match. It never restores an
+unverified candidate. A corrupt central copy does not block recovery from a
+verified legacy original: if optional central import fails, restore warns and
+uses the retained legacy copy. Invalid directory metadata remains an error.
 
 Restore retains backups and the target's current executable permissions. If you
 roll back the CLI to v2.0, it will not see central backups: restore with v2.1 first
@@ -188,8 +198,9 @@ agpatch cleanup --prune-missing --delete    # reclaim removed client-version his
 agpatch cleanup --path /old/client/backend --keep 0  # inspect just one history
 ```
 
-Cleanup manages **central backup files only**. It never removes client binaries,
-Google installation/version directories, or legacy backups. It works without
+Cleanup manages **central backup files and recognized interrupted-write files
+only**. It never removes client binaries, Google installation/version
+directories, or legacy backups. It works without
 installed clients. `--path` selects one absolute target path even if it is gone;
 otherwise all central histories are inspected. `--target` is not supported here.
 
@@ -199,12 +210,23 @@ existing copy does not make it newer. In addition, any original exactly matching
 the installed original or producing the installed patched bytes is always kept,
 even with `--keep 0`. Retention can therefore keep more than N files. Copies for
 missing paths still follow retention unless `--prune-missing` is supplied; that
-option discards all their copies regardless of N. A temporarily missing or moved
-client counts as missing, so review the preview carefully.
+option discards all their copies regardless of N. Only a missing-file error
+counts as absence: access errors, I/O errors, or a non-directory path component
+cancel cleanup before deletion. A temporarily missing or moved client counts as
+missing, so review the preview carefully.
 
-`cleanup` prints KEEP/DELETE decisions, reasons, candidate count, and bytes to
-reclaim. Nothing is removed without `--delete`. Plans are recalculated on each
-invocation. A shared store lock serializes cleanup with apply/restore/migrate;
+Interrupted writes use `.agpatch-<destination>.tmp-<8-character-suffix>` names.
+Cleanup also recognizes v2.1.0 staging names (`<destination>.<8-character-suffix>`).
+Within the central store, destinations must be `target.json` or `<sha256>.bak`.
+These files appear as `interrupted write` in the preview and are removed only
+with `--delete`, under the store lock. A history without metadata is processed
+only if it contains exclusively recognized staging files or is empty; real
+backups without metadata and unknown files cause an error. Staging files beside
+client binaries are outside the central cleanup scope.
+
+`cleanup` prints KEEP/DELETE decisions, reasons, candidate file count, and bytes to
+reclaim (including recognized staging files). Nothing is removed without
+`--delete`. Plans are recalculated on each invocation. A shared store lock serializes cleanup with apply/restore/migrate;
 metadata, hashes, ownership, file types, and installed target snapshots are
 validated before any deletion. Corruption, unsafe entries, or an unknown/mixed
 installed target abort the whole plan. Keep clients/updaters stopped: external
@@ -220,8 +242,10 @@ ownership, permissions, and extended attributes are rejected. Existing
 content-addressed backups must match their name and bytes.
 
 The lock coordinates agpatch only. A vendor updater or another process can still
-race the final check/rename. `/proc` process detection is best effort and may be
-limited by permissions or namespaces. Keep the client/updater stopped. Use only
+race the final check/rename. `/proc` process detection compares executable device
+and inode, so parent-directory aliases do not bypass it, and also checks canonical
+paths for still-running replaced executables. Detection is best effort and may
+be limited by permissions or namespaces. Keep the client/updater stopped. Use only
 trusted, user-controlled directories; this is not a defense against another
 process running as your user. The entire target and backups are read into memory,
 so large files need sufficient RAM and disk space. Atomic writes preserve regular
@@ -230,7 +254,8 @@ permission bits, not timestamps or arbitrary metadata.
 ## Development and releases
 
 Everything, including tests and packaging, uses the Python standard library.
-Tests use synthetic ELF-like bytes and do not test vendor functionality.
+Tests use synthetic ELF-like bytes plus temporary copies of a local OS executable
+for process-detection checks; they do not test vendor functionality.
 
 ```bash
 python3 -m unittest -v
