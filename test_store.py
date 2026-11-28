@@ -132,7 +132,7 @@ class StoreTests(unittest.TestCase):
         versions = self.add_versions()
         before = {p: p.read_bytes() for p in versions}
         output = self.cleanup()
-        self.assertIn('Dry run: 2 backup(s)', output)
+        self.assertIn('Dry run: 2 file(s)', output)
         self.assertEqual({p: p.read_bytes() for p in versions}, before)
         self.cleanup(delete=True)
         self.assertEqual([p.exists() for p in versions], [False, False, True, True])

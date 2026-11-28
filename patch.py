@@ -12,10 +12,23 @@ import sys
 import tempfile
 from pathlib import Path
 
-VERSION = '2.1.0'
+VERSION = '2.1.1'
 OLD = b'ineligible'
 NEW = b'inexigible'
 HEX = re.compile(r'[0-9a-f]{64}')
+STAGING = re.compile(
+    r'(?:\.agpatch-(?:target\.json|[0-9a-f]{64}\.bak)\.tmp-|'
+    r'(?:target\.json|[0-9a-f]{64}\.bak)\.)[a-z0-9_]{8}'
+)
+
+
+def path_exists(path):
+    """Only ENOENT means absent; permission and I/O errors must propagate."""
+    try:
+        Path(path).lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def checked_stat(path):
@@ -38,8 +51,8 @@ def fingerprint(info):
 
 
 def private_dir(path, create=False):
-    if create and not os.path.lexists(path):
-        if not os.path.lexists(path.parent):
+    if create and not path_exists(path):
+        if not path_exists(path.parent):
             private_dir(path.parent, create=True)
         path.mkdir(mode=0o700, exist_ok=True)
         sync_directory(path.parent)
@@ -63,7 +76,7 @@ def sync_directory(path):
 
 def atomic_write(path, data, mode, expected=None):
     before = fingerprint(checked_stat(path)) if expected is not None else None
-    fd, name = tempfile.mkstemp(prefix=path.name + '.', dir=path.parent)
+    fd, name = tempfile.mkstemp(prefix='.agpatch-' + path.name + '.tmp-', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
             stream.write(data)
@@ -76,7 +89,7 @@ def atomic_write(path, data, mode, expected=None):
         os.replace(name, path)
         sync_directory(path.parent)
     finally:
-        if os.path.exists(name):
+        if path_exists(name):
             os.unlink(name)
 
 
@@ -96,9 +109,9 @@ def store_root(create=False):
         raise ValueError('XDG_DATA_HOME must be an absolute path')
     app = base / 'agpatch'
     root = app / 'backups'
-    if create or os.path.lexists(app):
+    if create or path_exists(app):
         private_dir(app, create)
-    if create or os.path.lexists(root):
+    if create or path_exists(root):
         private_dir(root, create)
     return root
 
@@ -148,14 +161,14 @@ def save_backup(path, data):
     store_root(create=True)
     folder = private_dir(backup_dir(path), create=True)
     record = folder / 'target.json'
-    if os.path.lexists(record):
+    if path_exists(record):
         if read_record(folder) != path:
             raise ValueError('Backup metadata does not match target')
     else:
         metadata = json.dumps({'schema': 1, 'path': str(path)}, ensure_ascii=True) + '\n'
         atomic_write(record, metadata.encode('utf-8'), 0o600)
     backup = folder / (digest(data) + '.bak')
-    if os.path.lexists(backup):
+    if path_exists(backup):
         checked_stat(backup)
         if backup.read_bytes() != data:
             raise ValueError('Existing SHA-256 backup does not match; refusing overwrite')
@@ -166,18 +179,18 @@ def save_backup(path, data):
 
 def legacy_candidates(path):
     folder = legacy_dir(path)
-    if os.path.lexists(folder):
+    if path_exists(folder):
         private_dir(folder)
         yield from sorted(folder.glob('*.bak'))
     for suffix in ('.wslpatch.bak', '.bak'):
         p = path.with_name(path.name + suffix)
-        if os.path.lexists(p):
+        if path_exists(p):
             yield p
 
 
 def candidates(path):
     folder = backup_dir(path)
-    if os.path.lexists(folder):
+    if path_exists(folder):
         if read_record(folder) != path:
             raise ValueError('Backup target mismatch')
         yield from sorted(folder.glob('*.bak'))
@@ -185,8 +198,10 @@ def candidates(path):
 
 
 def read_backup(backup, hashed=True):
-    checked_stat(backup)
+    before = fingerprint(checked_stat(backup))
     data = backup.read_bytes()
+    if fingerprint(checked_stat(backup)) != before:
+        raise ValueError(f'Backup changed while reading: {backup}')
     if not original(data) or (hashed and backup.name != digest(data) + '.bak'):
         raise ValueError(f'Invalid or corrupt original backup: {backup}')
     return data
@@ -194,16 +209,39 @@ def read_backup(backup, hashed=True):
 
 def matching_backup(path, data):
     for backup in candidates(path):
-        raw = read_backup(backup, backup.parent in (backup_dir(path), legacy_dir(path)))
+        try:
+            raw = read_backup(backup, backup.parent in (backup_dir(path), legacy_dir(path)))
+        except (OSError, ValueError) as exc:
+            print(f'Warning: skipping backup {backup}: {exc}', file=sys.stderr)
+            continue
         if raw.replace(OLD, NEW) == data:
             return backup, raw
     return None, None
 
 
+def import_matching_backup(path, source, raw):
+    if source.parent == backup_dir(path):
+        return source
+    try:
+        return save_backup(path, raw)
+    except (OSError, ValueError) as exc:
+        # A failed optional import must not prevent exact-match legacy recovery.
+        print(f'Warning: central import failed; retaining legacy copy {source}: {exc}',
+              file=sys.stderr)
+        return source
+
+
 def running(path):
+    target = path.stat()
+    identity = (target.st_dev, target.st_ino)
+    canonical = str(path.resolve(strict=True))
     for entry in Path('/proc').glob('[0-9]*/exe'):
         try:
-            if os.readlink(entry).removesuffix(' (deleted)') == str(path):
+            executable = entry.stat()
+            if (executable.st_dev, executable.st_ino) == identity:
+                return True
+            # Also detect a still-running replaced inode at the same canonical path.
+            if os.readlink(entry).removesuffix(' (deleted)') == canonical:
                 return True
         except OSError:
             continue
@@ -225,11 +263,19 @@ def handle(path, action):
 
 def operate(path, action):
     if action == 'migrate':
-        # Validate the complete import before writing anything; retain legacy files.
-        copies = [(p, read_backup(p, p.parent == legacy_dir(path)))
-                  for p in legacy_candidates(path)]
-        for _, raw in copies:
+        # First validate everything, retaining only small records, not file bytes.
+        copies = []
+        for source in legacy_candidates(path):
+            raw = read_backup(source, source.parent == legacy_dir(path))
+            copies.append((source, digest(raw), fingerprint(checked_stat(source))))
+            del raw
+        # Revalidate each source during import; interrupted imports are repeatable.
+        for source, sha, snapshot in copies:
+            raw = read_backup(source, source.parent == legacy_dir(path))
+            if digest(raw) != sha or fingerprint(checked_stat(source)) != snapshot:
+                raise ValueError(f'Legacy backup changed during migration: {source}')
             save_backup(path, raw)
+            del raw
         print(f'{path}: imported {len(copies)} legacy backup(s); originals retained.')
         return
     data = path.read_bytes()
@@ -248,9 +294,9 @@ def operate(path, action):
     if action == 'apply' and state == 'patched':
         backup, raw = matching_backup(path, data)
         if backup:
-            backup = save_backup(path, raw)
+            backup = import_matching_backup(path, backup, raw)
         print('  Already appears patched; no change.' +
-              (f' Central backup: {backup}' if backup else ' No matching backup found.'))
+              (f' Matching backup: {backup}' if backup else ' No matching backup found.'))
         return
     if action == 'restore' and state == 'original':
         print('  Already original; no change.')
@@ -268,15 +314,16 @@ def operate(path, action):
         backup, raw = matching_backup(path, data)
         if backup is None:
             raise ValueError('No matching original backup; no change')
-        backup = save_backup(path, raw)
+        backup = import_matching_backup(path, backup, raw)
         atomic_write(path, raw, path.stat().st_mode, expected=sha)
         print(f'  Restored from {backup}; backup retained.')
 
 
 def target_snapshot(path):
-    if not os.path.lexists(path):
+    try:
+        before = fingerprint(checked_stat(path))
+    except FileNotFoundError:
         return None, None
-    before = fingerprint(checked_stat(path))
     data = path.read_bytes()
     if fingerprint(checked_stat(path)) != before:
         raise ValueError(f'Target changed during cleanup planning: {path}')
@@ -291,7 +338,7 @@ def cleanup(keep=2, delete=False, path=None, prune_missing=False):
     if delete and os.geteuid() == 0:
         raise ValueError('Do not run as root')
     root = store_root()
-    if not root.exists():
+    if not path_exists(root):
         print('No central backups found.')
         return
     selected = Path(os.path.abspath(path)) if path is not None else None
@@ -299,16 +346,27 @@ def cleanup(keep=2, delete=False, path=None, prune_missing=False):
         folders = [backup_dir(selected)] if selected else sorted(p for p in root.iterdir() if p.name != '.lock')
         plan, snapshots = [], []
         for folder in folders:
-            if selected and not os.path.lexists(folder):
+            if selected and not path_exists(folder):
                 continue
             if HEX.fullmatch(folder.name) is None:
                 raise ValueError(f'Unexpected backup store entry: {folder}')
+            private_dir(folder)
+            entries = sorted(folder.iterdir())
+            staging = [p for p in entries if STAGING.fullmatch(p.name)]
+            for temporary in staging:
+                plan.append((temporary, checked_stat(temporary), True, 'interrupted write'))
+            if not path_exists(folder / 'target.json'):
+                if any(p not in staging for p in entries):
+                    raise ValueError(f'Missing target metadata in nonempty history: {folder}')
+                # A crash may occur before the first metadata rename. Only recognized
+                # staging files (or an empty directory) are safe without metadata.
+                continue
             target = read_record(folder)
             snapshot, current = target_snapshot(target)
             snapshots.append((target, snapshot))
             versions = []
-            for backup in sorted(folder.iterdir()):
-                if backup.name == 'target.json':
+            for backup in entries:
+                if backup.name == 'target.json' or backup in staging:
                     continue
                 info = checked_stat(backup)
                 raw = read_backup(backup)
@@ -325,7 +383,7 @@ def cleanup(keep=2, delete=False, path=None, prune_missing=False):
         for backup, info, remove, reason in plan:
             print(f'{"DELETE" if remove else "KEEP"} {backup} ({info.st_size} bytes; {reason})')
         count = sum(remove for _, _, remove, _ in plan)
-        print(f'{"Plan:" if delete else "Dry run:"} {count} backup(s), {total} bytes; keep={keep}.')
+        print(f'{"Plan:" if delete else "Dry run:"} {count} file(s), {total} bytes; keep={keep}.')
         if not delete:
             print('No files removed. Use --delete to execute this plan.')
             return
@@ -340,7 +398,7 @@ def cleanup(keep=2, delete=False, path=None, prune_missing=False):
             if remove:
                 backup.unlink()
                 sync_directory(backup.parent)
-        print(f'Removed {count} backup(s); target files and legacy backups unchanged.')
+        print(f'Removed {count} file(s); target files and legacy backups unchanged.')
 
 
 def main():
