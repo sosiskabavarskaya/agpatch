@@ -303,3 +303,16 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.cleanup(delete=True)
         self.assertTrue(all(p.exists() for p in versions))
+
+    def test_backup_sync_failure_never_changes_target(self):
+        real_sync = cli.sync_directory
+
+        def fail_when_syncing_store(path):
+            if path.name == 'backups':
+                raise OSError('simulated fsync failure')
+            real_sync(path)
+
+        with patch('patch.sync_directory', side_effect=fail_when_syncing_store):
+            with self.assertRaises(OSError):
+                cli.handle(self.path, 'apply')
+        self.assertEqual(self.path.read_bytes(), self.raw)

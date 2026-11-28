@@ -38,8 +38,11 @@ def fingerprint(info):
 
 
 def private_dir(path, create=False):
-    if create:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if create and not os.path.lexists(path):
+        if not os.path.lexists(path.parent):
+            private_dir(path.parent, create=True)
+        path.mkdir(mode=0o700, exist_ok=True)
+        sync_directory(path.parent)
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise ValueError(f'Backup directory must be owned by you and private (0700): {path}')

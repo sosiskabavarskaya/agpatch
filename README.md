@@ -120,11 +120,14 @@ succeed while another fails. Inspect the output before retrying.
 
 To upgrade the CLI, download the desired release into a fresh directory, verify
 `SHA256SUMS`, extract, and run `bash install.sh` again. No configuration migration
-is needed. Installing an older release similarly rolls back the CLI itself.
+is needed. Run gpatch migrate to copy v2.0 backups into the central store;
+legacy copies remain readable. Keep XDG_DATA_HOME consistent across commands.
+Installing an older release rolls back the CLI, but v2.0 cannot read central copies.
 
 Google updates can replace patched files. Let the update finish, close the client
 again, run `agpatch status`, then `agpatch refresh`. Each new original gets a
-separate backup. No automatic reapplication or client process termination occurs.
+separate central backup. No copies are automatically deleted, and no automatic
+reapplication or client process termination occurs.
 
 ## Restore and uninstall
 
