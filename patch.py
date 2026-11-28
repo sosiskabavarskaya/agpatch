@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Local Antigravity WSL binary maintenance utility."""
+"""Local Antigravity Linux/WSL binary maintenance utility."""
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
+import json
 import os
+import re
 import stat
 import sys
 import tempfile
 from pathlib import Path
 
-VERSION = '2.0.0'
+VERSION = '2.1.0'
 OLD = b'ineligible'
 NEW = b'inexigible'
+HEX = re.compile(r'[0-9a-f]{64}')
 
 
 def checked_stat(path):
@@ -27,12 +31,35 @@ def checked_stat(path):
     return info
 
 
+def fingerprint(info):
+    # Reads may update atime; it is not evidence of a competing writer.
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def private_dir(path, create=False):
+    if create:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError(f'Backup directory must be owned by you and private (0700): {path}')
+    return path
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def atomic_write(path, data, mode, expected=None):
-    before = checked_stat(path) if expected is not None else None
+    before = fingerprint(checked_stat(path)) if expected is not None else None
     fd, name = tempfile.mkstemp(prefix=path.name + '.', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
@@ -41,14 +68,10 @@ def atomic_write(path, data, mode, expected=None):
             os.fchmod(stream.fileno(), stat.S_IMODE(mode) & 0o777)
             os.fsync(stream.fileno())
         if expected is not None:
-            if digest(path.read_bytes()) != expected or checked_stat(path) != before:
+            if digest(path.read_bytes()) != expected or fingerprint(checked_stat(path)) != before:
                 raise ValueError('File changed during operation; retry after update completes')
         os.replace(name, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        sync_directory(path.parent)
     finally:
         if os.path.exists(name):
             os.unlink(name)
@@ -64,7 +87,25 @@ def targets(kind, home=None):
         yield from sorted((home / '.antigravity-server/bin').glob('*/language_server'))
 
 
+def store_root(create=False):
+    base = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share')
+    if not base.is_absolute():
+        raise ValueError('XDG_DATA_HOME must be an absolute path')
+    app = base / 'agpatch'
+    root = app / 'backups'
+    if create or os.path.lexists(app):
+        private_dir(app, create)
+    if create or os.path.lexists(root):
+        private_dir(root, create)
+    return root
+
+
 def backup_dir(path):
+    key = digest(os.fsencode(os.path.abspath(path)))
+    return store_root() / key
+
+
+def legacy_dir(path):
     return path.parent / ('.' + path.name + '.wslpatch-backups')
 
 
@@ -72,14 +113,46 @@ def original(data):
     return data.startswith(b'\x7fELF') and OLD in data and NEW not in data
 
 
-def save_backup(path, data, mode):
-    folder = backup_dir(path)
-    folder.mkdir(mode=0o700, exist_ok=True)
-    info = folder.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        raise ValueError('Backup directory must be owned by you and private (0700)')
+@contextmanager
+def file_lock(path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, 'a') as lock:
+        info = os.fstat(lock.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o7022:
+            raise ValueError('Unsafe lock file; no change')
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def read_record(folder):
+    private_dir(folder)
+    record = folder / 'target.json'
+    checked_stat(record)
+    metadata = json.loads(record.read_text(encoding='utf-8'))
+    if not isinstance(metadata, dict) or metadata.get('schema') != 1:
+        raise ValueError(f'Invalid backup metadata: {record}')
+    target = metadata.get('path')
+    if not isinstance(target, str) or '\x00' in target or not Path(target).is_absolute():
+        raise ValueError(f'Invalid backup target: {record}')
+    path = Path(os.path.abspath(target))
+    if str(path) != target or digest(os.fsencode(target)) != folder.name:
+        raise ValueError(f'Backup target hash mismatch: {record}')
+    return path
+
+
+def save_backup(path, data):
+    # Called while holding the store lock. Backups never inherit executable bits.
+    store_root(create=True)
+    folder = private_dir(backup_dir(path), create=True)
+    record = folder / 'target.json'
+    if os.path.lexists(record):
+        if read_record(folder) != path:
+            raise ValueError('Backup metadata does not match target')
+    else:
+        metadata = json.dumps({'schema': 1, 'path': str(path)}, ensure_ascii=True) + '\n'
+        atomic_write(record, metadata.encode('utf-8'), 0o600)
     backup = folder / (digest(data) + '.bak')
-    if backup.exists():
+    if os.path.lexists(backup):
         checked_stat(backup)
         if backup.read_bytes() != data:
             raise ValueError('Existing SHA-256 backup does not match; refusing overwrite')
@@ -88,31 +161,46 @@ def save_backup(path, data, mode):
     return backup
 
 
-def candidates(path):
-    yield from sorted(backup_dir(path).glob('*.bak'))
+def legacy_candidates(path):
+    folder = legacy_dir(path)
+    if os.path.lexists(folder):
+        private_dir(folder)
+        yield from sorted(folder.glob('*.bak'))
     for suffix in ('.wslpatch.bak', '.bak'):
         p = path.with_name(path.name + suffix)
-        if p.is_file():
+        if os.path.lexists(p):
             yield p
+
+
+def candidates(path):
+    folder = backup_dir(path)
+    if os.path.lexists(folder):
+        if read_record(folder) != path:
+            raise ValueError('Backup target mismatch')
+        yield from sorted(folder.glob('*.bak'))
+    yield from legacy_candidates(path)
+
+
+def read_backup(backup, hashed=True):
+    checked_stat(backup)
+    data = backup.read_bytes()
+    if not original(data) or (hashed and backup.name != digest(data) + '.bak'):
+        raise ValueError(f'Invalid or corrupt original backup: {backup}')
+    return data
 
 
 def matching_backup(path, data):
     for backup in candidates(path):
-        checked_stat(backup)
-        raw = backup.read_bytes()
-        if original(raw) and raw.replace(OLD, NEW) == data:
-            if backup.parent == backup_dir(path) and backup.stem != digest(raw):
-                continue
+        raw = read_backup(backup, backup.parent in (backup_dir(path), legacy_dir(path)))
+        if raw.replace(OLD, NEW) == data:
             return backup, raw
     return None, None
 
 
 def running(path):
-    # Detect processes whose executable is this file (including replaced inode).
     for entry in Path('/proc').glob('[0-9]*/exe'):
         try:
-            name = os.readlink(entry).removesuffix(' (deleted)')
-            if name == str(path):
+            if os.readlink(entry).removesuffix(' (deleted)') == str(path):
                 return True
         except OSError:
             continue
@@ -125,19 +213,22 @@ def handle(path, action):
     if action == 'status':
         return operate(path, action)
     if os.geteuid() == 0:
-        raise ValueError('Do not run as root; use your normal WSL account')
-    lock_path = path.with_name('.' + path.name + '.wslpatch.lock')
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    with os.fdopen(fd, 'a') as lock:
-        info = os.fstat(lock.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o022:
-            raise ValueError('Unsafe lock file; no change')
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        checked_stat(path)
-        return operate(path, action)
+        raise ValueError('Do not run as root; use your normal Linux/WSL account')
+    with file_lock(store_root(create=True) / '.lock'):
+        with file_lock(path.with_name('.' + path.name + '.wslpatch.lock')):
+            checked_stat(path)
+            return operate(path, action)
 
 
 def operate(path, action):
+    if action == 'migrate':
+        # Validate the complete import before writing anything; retain legacy files.
+        copies = [(p, read_backup(p, p.parent == legacy_dir(path)))
+                  for p in legacy_candidates(path)]
+        for _, raw in copies:
+            save_backup(path, raw)
+        print(f'{path}: imported {len(copies)} legacy backup(s); originals retained.')
+        return
     data = path.read_bytes()
     if not data.startswith(b'\x7fELF'):
         raise ValueError('Not an ELF binary')
@@ -147,13 +238,16 @@ def operate(path, action):
              'patched' if new_count and not old_count else 'unknown/mixed')
     print(f'{path}\n  state={state} original={old_count} modified={new_count}\n  sha256={sha}')
     if action == 'status':
-        print(f'  backups={len(list(candidates(path)))}')
+        print(f'  backup_store={store_root()}\n  backups={len(list(candidates(path)))}')
         return
     if state == 'unknown/mixed':
         raise ValueError('Unknown or mixed signature state; no change')
     if action == 'apply' and state == 'patched':
-        backup, _ = matching_backup(path, data)
-        print('  Already appears patched; no change.' + (' Matching backup found.' if backup else ' No matching backup found.'))
+        backup, raw = matching_backup(path, data)
+        if backup:
+            backup = save_backup(path, raw)
+        print('  Already appears patched; no change.' +
+              (f' Central backup: {backup}' if backup else ' No matching backup found.'))
         return
     if action == 'restore' and state == 'original':
         print('  Already original; no change.')
@@ -162,9 +256,8 @@ def operate(path, action):
         raise ValueError('Backend is running; close its client and stop the process first')
     if action == 'apply':
         mode = path.stat().st_mode
-        backup = save_backup(path, data, mode)
+        backup = save_backup(path, data)
         patched = data.replace(OLD, NEW)
-        assert len(patched) == len(data)
         atomic_write(path, patched, mode, expected=sha)
         print(f'  Patched {old_count} occurrences; backup: {backup}')
         print(f'  patched_sha256={digest(patched)}')
@@ -172,19 +265,107 @@ def operate(path, action):
         backup, raw = matching_backup(path, data)
         if backup is None:
             raise ValueError('No matching original backup; no change')
+        backup = save_backup(path, raw)
         atomic_write(path, raw, path.stat().st_mode, expected=sha)
         print(f'  Restored from {backup}; backup retained.')
+
+
+def target_snapshot(path):
+    if not os.path.lexists(path):
+        return None, None
+    before = fingerprint(checked_stat(path))
+    data = path.read_bytes()
+    if fingerprint(checked_stat(path)) != before:
+        raise ValueError(f'Target changed during cleanup planning: {path}')
+    if not original(data) and not (data.startswith(b'\x7fELF') and NEW in data and OLD not in data):
+        raise ValueError(f'Unknown/mixed target; cleanup refused: {path}')
+    return (before, digest(data)), data
+
+
+def cleanup(keep=2, delete=False, path=None, prune_missing=False):
+    if keep < 0:
+        raise ValueError('--keep must be nonnegative')
+    if delete and os.geteuid() == 0:
+        raise ValueError('Do not run as root')
+    root = store_root()
+    if not root.exists():
+        print('No central backups found.')
+        return
+    selected = Path(os.path.abspath(path)) if path is not None else None
+    with file_lock(root / '.lock'):
+        folders = [backup_dir(selected)] if selected else sorted(p for p in root.iterdir() if p.name != '.lock')
+        plan, snapshots = [], []
+        for folder in folders:
+            if selected and not os.path.lexists(folder):
+                continue
+            if HEX.fullmatch(folder.name) is None:
+                raise ValueError(f'Unexpected backup store entry: {folder}')
+            target = read_record(folder)
+            snapshot, current = target_snapshot(target)
+            snapshots.append((target, snapshot))
+            versions = []
+            for backup in sorted(folder.iterdir()):
+                if backup.name == 'target.json':
+                    continue
+                info = checked_stat(backup)
+                raw = read_backup(backup)
+                active = current is not None and (raw == current or raw.replace(OLD, NEW) == current)
+                versions.append((backup, info, active))
+            versions.sort(key=lambda v: (-v[1].st_mtime_ns, v[0].name))
+            for index, (backup, info, active) in enumerate(versions):
+                missing = snapshot is None and prune_missing
+                remove = missing or (index >= keep and not active)
+                reason = ('missing target' if missing else 'installed version' if active
+                          else 'retention' if not remove else 'obsolete')
+                plan.append((backup, info, remove, reason))
+        total = sum(info.st_size for _, info, remove, _ in plan if remove)
+        for backup, info, remove, reason in plan:
+            print(f'{"DELETE" if remove else "KEEP"} {backup} ({info.st_size} bytes; {reason})')
+        count = sum(remove for _, _, remove, _ in plan)
+        print(f'{"Plan:" if delete else "Dry run:"} {count} backup(s), {total} bytes; keep={keep}.')
+        if not delete:
+            print('No files removed. Use --delete to execute this plan.')
+            return
+        # Recheck the complete plan before the first unlink; no recursive deletion.
+        for target, snapshot in snapshots:
+            if target_snapshot(target)[0] != snapshot:
+                raise ValueError(f'Target changed; cleanup cancelled: {target}')
+        for backup, info, _, _ in plan:
+            if fingerprint(checked_stat(backup)) != fingerprint(info):
+                raise ValueError(f'Backup changed; cleanup cancelled: {backup}')
+        for backup, _, remove, _ in plan:
+            if remove:
+                backup.unlink()
+                sync_directory(backup.parent)
+        print(f'Removed {count} backup(s); target files and legacy backups unchanged.')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--version', action='version', version=VERSION)
-    parser.add_argument('action', choices=['status', 'apply', 'restore', 'refresh'])
+    parser.add_argument('action', choices=['status', 'apply', 'restore', 'refresh', 'migrate', 'cleanup'])
     group = parser.add_mutually_exclusive_group()
-    group.add_argument('--target', choices=['agy', 'desktop', 'all'], default='all')
-    group.add_argument('--path', type=Path, help='Explicit binary path')
+    group.add_argument('--target', choices=['agy', 'desktop', 'all'])
+    group.add_argument('--path', type=Path, help='Explicit binary path (also selects its backup history)')
+    parser.add_argument('--keep', type=int, help='Cleanup: retain N newest backups per target (default: 2)')
+    parser.add_argument('--delete', action='store_true', help='Cleanup: execute deletion; otherwise preview only')
+    parser.add_argument('--prune-missing', action='store_true',
+                        help='Cleanup: discard all backups for missing target paths')
     args = parser.parse_args()
-    paths = [args.path] if args.path else list(targets(args.target))
+    if args.action == 'cleanup':
+        if args.target is not None:
+            parser.error('cleanup accepts --path or the entire store, not --target')
+        if args.keep is not None and args.keep < 0:
+            parser.error('--keep must be nonnegative')
+        try:
+            cleanup(2 if args.keep is None else args.keep, args.delete, args.path, args.prune_missing)
+        except (OSError, ValueError) as exc:
+            print(f'cleanup: {exc}', file=sys.stderr)
+            return 1
+        return 0
+    if args.keep is not None or args.delete or args.prune_missing:
+        parser.error('--keep, --delete and --prune-missing are only supported for cleanup')
+    paths = [args.path] if args.path else list(targets(args.target or 'all'))
     if not paths:
         parser.error('No target binaries found')
     failed = False

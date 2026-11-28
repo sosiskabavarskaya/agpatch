@@ -10,6 +10,9 @@ class Tests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        environment = patch.dict(os.environ, {'XDG_DATA_HOME': str(Path(self.tmp.name) / 'data')})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.p = Path(self.tmp.name) / 'agy'
         self.raw = b'\x7fELF' + OLD + b'_' + OLD
         self.p.write_bytes(self.raw)

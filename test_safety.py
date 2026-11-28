@@ -17,6 +17,9 @@ class SafetyTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        environment = patch.dict(os.environ, {'XDG_DATA_HOME': str(Path(self.temp.name) / 'data')})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.path = Path(self.temp.name) / 'backend'
         self.raw = b'\x7fELF-test-' + cli.OLD
         self.path.write_bytes(self.raw)
@@ -77,6 +80,7 @@ class SafetyTests(unittest.TestCase):
             cli.handle(self.path, 'apply')
 
     def test_backup_directory_symlink(self):
+        cli.store_root(create=True)
         cli.backup_dir(self.path).symlink_to(self.path.parent, target_is_directory=True)
         with self.assertRaises(ValueError):
             cli.handle(self.path, 'apply')
