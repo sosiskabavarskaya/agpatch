@@ -4,9 +4,9 @@ A small, dependency-free CLI for maintaining a local Antigravity client patch on
 Linux and WSL. Python 3.10 or newer; no pip packages, daemon, network access, or
 administrator privileges are required by the CLI.
 
-This is a **private personal project**. Version 2.0.0 is the first packaged
-release. A stable CLI release does not imply verified compatibility with current
-Google clients.
+This is a **private personal project**. Version 2.1.0 includes a central backup
+store, migration from legacy copies, and cleanup with a preview. A stable CLI
+release does not imply verified compatibility with current Google clients.
 
 ## What it does
 
@@ -55,13 +55,13 @@ The repository and its releases are private, so authenticate GitHub CLI first
 running agpatch. If Python is missing, install Ubuntu's `python3` package first.
 
 ```bash
-mkdir -p ~/Downloads/agpatch-2.0.0
-cd ~/Downloads/agpatch-2.0.0
-gh release download v2.0.0 --repo sosiskabavarskaya/agpatch \
-  --pattern 'agpatch-2.0.0-linux.tar.gz' --pattern SHA256SUMS
+mkdir -p ~/Downloads/agpatch-2.1.0
+cd ~/Downloads/agpatch-2.1.0
+gh release download v2.1.0 --repo sosiskabavarskaya/agpatch \
+  --pattern 'agpatch-2.1.0-linux.tar.gz' --pattern SHA256SUMS
 sha256sum -c SHA256SUMS
-tar -xzf agpatch-2.0.0-linux.tar.gz
-cd agpatch-2.0.0-linux
+tar -xzf agpatch-2.1.0-linux.tar.gz
+cd agpatch-2.1.0-linux
 bash install.sh
 export PATH="$HOME/.local/bin:$PATH"
 agpatch --version
@@ -78,7 +78,7 @@ Alternatively, install from a reviewed checkout:
 ```bash
 gh repo clone sosiskabavarskaya/agpatch
 cd agpatch
-git checkout v2.0.0
+git checkout v2.1.0
 bash install.sh
 ```
 
@@ -93,6 +93,8 @@ agpatch apply --target agy
 agpatch apply --target desktop
 agpatch refresh                  # alias for apply; no download or watcher
 agpatch restore --target all
+agpatch migrate                  # copy legacy backups into the central store
+agpatch cleanup                  # preview obsolete backup removal
 agpatch status --path /absolute/path/to/backend
 agpatch apply --path /absolute/path/to/backend
 agpatch --help
@@ -106,12 +108,12 @@ changes the Windows application. With `--path`, only that file is selected.
 `status` reports signature counts, SHA-256, and backup candidate count. Its
 `original`/`patched` labels describe byte signatures, not vendor authenticity.
 An ELF containing neither signature or both is reported as `unknown/mixed`;
-apply/restore refuse it. Applying again is a no-op. A previously patched file
+apply/restore refuse it. Cleanup also refuses an unknown installed target. Applying again is a no-op. A previously patched file
 without a matching backup cannot be restored by agpatch.
 
 Exit codes: `0` means the requested operation completed (including no-ops),
 `1` means at least one target failed, and `2` means invalid arguments or no
-matching targets. Multi-target operations are not transactional: some files may
+matching targets. Cleanup works even with no clients installed. Multi-target operations are not transactional: some files may
 succeed while another fails. Inspect the output before retrying.
 
 ## Upgrade and client updates
@@ -137,18 +139,79 @@ want to undo the binary patch. If no matching backup survives, reinstall that
 client from Google's official distribution; do not copy an unrelated old backend
 into place.
 
-Backups live beside each binary in
-`.<binary>.wslpatch-backups/<original-sha256>.bak`, with private directories and
-new backup files set to `0600`. Existing legacy `.bak` and `.wslpatch.bak` files
-are accepted only if their bytes produce the exact current patched file.
-Restoration retains backups and the target's current executable permissions.
-A vendor updater may remove old version directories and their backups. Each
-backup can consume hundreds of MB; keep your own private external copy if needed.
-Never upload these vendor files, backups, or local diagnostic paths to GitHub.
+## Central backups and migration
+
+New originals are stored outside the client installation:
+
+```text
+${XDG_DATA_HOME:-$HOME/.local/share}/agpatch/backups/
+  <sha256-of-absolute-target-path>/
+    target.json
+    <sha256-of-original-bytes>.bak
+```
+
+`XDG_DATA_HOME` must be absolute when set; an empty value uses the default.
+Directories are private (`0700`), and backups/metadata use `0600`. Metadata records
+schema version 1 and the absolute local target path. Treat the entire store as
+private: it contains Google executables and local paths. Never upload it to GitHub.
+A vendor updater deleting an old installation directory no longer removes these
+central copies. Each backup may consume hundreds of MB.
+
+Histories are separate for each absolute target path, including desktop version
+paths; different binaries with the same name never share a history. Renaming a
+client directory or changing `XDG_DATA_HOME` does not automatically relocate its
+history. Keep an external private copy of the store if you need disaster recovery.
+
+v2.0 directories (`.<binary>.wslpatch-backups/<sha256>.bak`) and sibling `.bak` /
+`.wslpatch.bak` files remain rollback candidates. `agpatch migrate` validates and
+copies all legacy originals for selected/discovered targets into the central
+store, without changing the client or deleting old copies. It is safe to repeat.
+Use `--path` for an existing target outside automatic discovery. Applying to an
+already patched file or restoring it also imports the matching legacy original.
+No vendor binaries are downloaded or executed during migration.
+
+Restore retains backups and the target's current executable permissions. If you
+roll back the CLI to v2.0, it will not see central backups: restore with v2.1 first
+or retain the original legacy copies. Uninstall leaves the central store intact.
+
+## Clean up obsolete backup versions
+
+```bash
+agpatch cleanup                             # preview; retain 2 newest per path
+agpatch cleanup --delete                    # execute the default retention plan
+agpatch cleanup --keep 1                    # preview a different retention count
+agpatch cleanup --prune-missing             # also preview all copies for missing paths
+agpatch cleanup --prune-missing --delete    # reclaim removed client-version histories
+agpatch cleanup --path /old/client/backend --keep 0  # inspect just one history
+```
+
+Cleanup manages **central backup files only**. It never removes client binaries,
+Google installation/version directories, or legacy backups. It works without
+installed clients. `--path` selects one absolute target path even if it is gone;
+otherwise all central histories are inspected. `--target` is not supported here.
+
+The newest `--keep N` copies (default 2, ordered by backup modification time with
+SHA-256 as a deterministic tie-breaker) are retained for each path. Reusing an
+existing copy does not make it newer. In addition, any original exactly matching
+the installed original or producing the installed patched bytes is always kept,
+even with `--keep 0`. Retention can therefore keep more than N files. Copies for
+missing paths still follow retention unless `--prune-missing` is supplied; that
+option discards all their copies regardless of N. A temporarily missing or moved
+client counts as missing, so review the preview carefully.
+
+`cleanup` prints KEEP/DELETE decisions, reasons, candidate count, and bytes to
+reclaim. Nothing is removed without `--delete`. Plans are recalculated on each
+invocation. A shared store lock serializes cleanup with apply/restore/migrate;
+metadata, hashes, ownership, file types, and installed target snapshots are
+validated before any deletion. Corruption, unsafe entries, or an unknown/mixed
+installed target abort the whole plan. Keep clients/updaters stopped: external
+programs do not honor agpatch locks. I/O errors during deletion can still leave a
+partially completed plan; rerun after resolving the error. Empty history directories
+and metadata remain for subsequent reuse. Deleting a backup is irreversible.
 
 ## Safety boundaries
 
-Writers use a per-target lock, same-directory atomic replacement, file and
+Writers use a shared store lock and a per-target lock, same-directory atomic replacement, file and
 directory fsync, and a pre-replacement hash/metadata check. Unsafe file types,
 ownership, permissions, and extended attributes are rejected. Existing
 content-addressed backups must match their name and bytes.
