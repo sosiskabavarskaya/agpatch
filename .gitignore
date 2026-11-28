@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.bak
+*.lock
+*.wslpatch-backups/
+dist/
+.venv/
+.env
+.env.*
+*.pem
+*.key
+*.deb
+*.tar.gz
+agy
+language_server
